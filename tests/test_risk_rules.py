@@ -1,104 +1,148 @@
 import math
 import os
 import sys
+from datetime import date, datetime
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from risk_rules import (  # noqa: E402
+    TRAILING_STOP_PCT,
     bracket_prices,
     calculate_shares_to_buy,
     daily_loss_exceeded,
     final_action,
     parse_stock_settings,
     rule_signal,
+    trend_signal,
     validate_stock_setting,
+    validate_trailing_stop,
+    waiting_for_new_trend,
 )
 
 
-def report(probability, rsi=50.0, beats_baseline=True):
-    return {"ml_up_probability": probability, "relative_strength_index": rsi,
-            "ml_beats_baseline": beats_baseline}
+def report(fast=110.0, slow=100.0):
+    return {"fast_average": fast, "slow_average": slow}
 
 
-# --- rule_signal -----------------------------------------------------------
+UP, DOWN = report(110.0, 100.0), report(95.0, 100.0)
 
-@pytest.mark.parametrize("probability, rsi, expected", [
-    (55.0, 69.9, "BUY"),     # at buy threshold
-    (80.0, 70.0, "HOLD"),    # RSI overbought blocks buy
-    (54.9, 50.0, "HOLD"),
-    (45.0, 50.0, "SELL"),    # at sell threshold
-    (10.0, 90.0, "SELL"),
-    (50.0, 50.0, "HOLD"),
-    (float("nan"), 50.0, "HOLD"),
-    (None, 50.0, "HOLD"),
-    (60.0, float("nan"), "HOLD"),
+
+# --- rule_signal: the 20/50-day trend ------------------------------------------
+
+@pytest.mark.parametrize("fast, slow, expected", [
+    (100.01, 100.0, "BUY"),
+    (100.0, 100.0, "SELL"),    # at the 50-day counts as a break
+    (90.0, 100.0, "SELL"),
+    (float("nan"), 100.0, "HOLD"),
+    (None, 100.0, "HOLD"),
+    (110.0, None, "HOLD"),
+    ("110", 100.0, "HOLD"),
 ])
-def test_rule_signal(probability, rsi, expected):
-    assert rule_signal(report(probability, rsi)) == expected
+def test_rule_signal(fast, slow, expected):
+    assert rule_signal(report(fast, slow)) == expected
+    assert trend_signal(fast, slow) == expected
 
 
-# --- final_action: Gemini can veto buys and add sells, never force a buy ---
-
-def test_gemini_buy_ignored_when_rules_say_hold():
-    action, note = final_action("BUY", "LOW", report(50.0))
-    assert action == "HOLD" and note.startswith("BLOCKED")
-
-
-def test_gemini_buy_ignored_when_probability_low():
-    action, _ = final_action("BUY", "LOW", report(30.0))
-    assert action == "SELL"
+def test_ml_probability_no_longer_decides():
+    # A low ML probability or high RSI does not sell or block a buy.
+    up = {**UP, "ml_up_probability": 10.0, "relative_strength_index": 90.0, "ml_beats_baseline": False}
+    assert rule_signal(up) == "BUY"
+    assert final_action("BUY", "LOW", up) == ("BUY", None)
 
 
-def test_gemini_buy_blocked_when_rsi_overbought():
-    action, _ = final_action("BUY", "LOW", report(70.0, rsi=75.0))
-    assert action == "HOLD"
+# --- final_action: Gemini can veto buys, never force one ---------------------
 
-
-def test_buy_needs_both_rules_and_gemini():
-    assert final_action("BUY", "MEDIUM", report(60.0)) == ("BUY", None)
-    action, note = final_action("HOLD", "LOW", report(60.0))
+def test_buy_needs_both_trend_and_gemini():
+    assert final_action("BUY", "MEDIUM", UP) == ("BUY", None)
+    action, note = final_action("HOLD", "LOW", UP)
     assert action == "HOLD" and "did not confirm" in note
 
 
+def test_gemini_buy_ignored_in_a_downtrend():
+    action, note = final_action("BUY", "LOW", DOWN)
+    assert action == "SELL" and "20-day" in note
+
+
 def test_high_risk_buy_blocked():
-    action, note = final_action("BUY", "HIGH", report(70.0))
+    action, note = final_action("BUY", "HIGH", UP)
     assert action == "HOLD" and note.startswith("BLOCKED")
 
 
-def test_rules_force_sell_even_if_gemini_holds():
-    action, note = final_action("HOLD", "LOW", report(40.0))
+def test_gemini_cannot_sell_while_the_trend_is_up():
+    # The trailing stop is the only early exit; a held stock stays held.
+    action, _ = final_action("SELL", "HIGH", UP)
+    assert action == "HOLD"
+
+
+def test_trend_break_sells_even_if_gemini_holds():
+    action, note = final_action("HOLD", "LOW", DOWN)
     assert action == "SELL" and note
+    assert final_action("SELL", "LOW", DOWN) == ("SELL", None)
 
 
-def test_gemini_protective_sell_allowed():
-    action, note = final_action("SELL", "HIGH", report(50.0))
+def test_unknown_trend_allows_only_a_protective_sell():
+    unknown = report(None, 100.0)
+    action, note = final_action("SELL", "HIGH", unknown)
     assert action == "SELL" and "Protective" in note
+    action, note = final_action("BUY", "LOW", unknown)
+    assert action == "HOLD" and note.startswith("BLOCKED")
+    assert final_action("HOLD", "LOW", unknown) == ("HOLD", None)
 
 
 def test_lowercase_and_missing_llm_values():
-    assert final_action("buy", "low", report(60.0)) == ("BUY", None)
-    assert final_action(None, None, report(50.0)) == ("HOLD", None)
+    assert final_action("buy", "low", UP) == ("BUY", None)
+    assert final_action(None, None, UP)[0] == "HOLD"
+
+
+def test_no_rebuy_after_a_trailing_stop_until_the_trend_resets():
+    action, note = final_action("BUY", "LOW", UP, wait_for_new_trend=True)
+    assert action == "HOLD" and note.startswith("BLOCKED") and "trailing stop" in note
+    # Waiting never blocks a sell.
+    assert final_action("HOLD", "LOW", DOWN, wait_for_new_trend=True)[0] == "SELL"
+
+
+@pytest.mark.parametrize("stop_date, trend_down_date, expected", [
+    (None, None, False),                                # never trailing-stopped
+    (date(2026, 12, 10), None, True),                   # trend never broke
+    (date(2026, 12, 10), date(2026, 12, 1), True),      # broke before the stop only
+    (date(2026, 12, 10), date(2026, 12, 10), False),    # broke the same day
+    (date(2026, 12, 10), date(2026, 12, 15), False),    # broke after: fresh cross allowed
+    (datetime(2026, 12, 10, 15, 0), date(2026, 12, 15), False),
+    ("2026-12-10", date(2026, 12, 15), False),          # unreadable stop date counts as none
+])
+def test_waiting_for_new_trend(stop_date, trend_down_date, expected):
+    assert waiting_for_new_trend(stop_date, trend_down_date) is expected
+
+
+@pytest.mark.parametrize("value", [0, 0.5, 51, "abc", None, math.inf])
+def test_validate_trailing_stop_rejects(value):
+    with pytest.raises(ValueError):
+        validate_trailing_stop(value)
+
+
+def test_default_trailing_stop_is_valid():
+    assert validate_trailing_stop(TRAILING_STOP_PCT) == 15.0
 
 
 # --- position sizing ---------------------------------------------------------
 
-def test_shares_capped_at_5_percent():
-    # equity 100k, cash 100k -> max spend 5k -> 50 shares at $100
-    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 0.0) == 50
+def test_shares_capped_at_20_percent_per_stock():
+    # equity 100k, cash 100k -> max spend 20k -> 200 shares at $100
+    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 0.0) == 200
 
 
 def test_cash_cap_applies_when_cash_is_low():
-    # 5% of 20k cash = 1k -> 10 shares
-    assert calculate_shares_to_buy(100.0, 20_000, 100_000, 0.0) == 10
+    # 95% of 10k cash = 9.5k -> 95 shares; never more than the cash on hand
+    assert calculate_shares_to_buy(100.0, 10_000, 100_000, 0.0) == 95
 
 
-def test_portfolio_cap_20_percent():
-    # 20k room - 18k held - 1k pending = 1k -> 10 shares
-    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 18_000, 1_000) == 10
-    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 20_000) == 0
-    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 25_000) == 0
+def test_portfolio_cap_80_percent():
+    # 80k room - 78k held - 1k pending = 1k -> 10 shares
+    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 78_000, 1_000) == 10
+    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 80_000) == 0
+    assert calculate_shares_to_buy(100.0, 100_000, 100_000, 85_000) == 0
 
 
 def test_unpriced_pending_buy_blocks():
@@ -114,7 +158,7 @@ def test_bad_inputs_buy_nothing(price, cash, equity):
 
 
 def test_price_above_budget_buys_nothing():
-    assert calculate_shares_to_buy(10_000.0, 100_000, 100_000, 0.0) == 0
+    assert calculate_shares_to_buy(30_000.0, 100_000, 100_000, 0.0) == 0
 
 
 # --- bracket prices and settings ----------------------------------------------
@@ -180,25 +224,3 @@ def test_parse_stock_settings_empty():
 ])
 def test_daily_loss_exceeded(equity, last_equity, expected):
     assert daily_loss_exceeded(equity, last_equity) is expected
-
-
-# --- ML model must beat the "stock goes up" baseline before any BUY ---------
-
-@pytest.mark.parametrize("beats_baseline", [False, None, "yes", 1])
-def test_buy_needs_model_that_beats_baseline(beats_baseline):
-    untrusted = report(70.0, beats_baseline=beats_baseline)
-    assert rule_signal(untrusted) == "HOLD"
-    action, note = final_action("BUY", "LOW", untrusted)
-    assert action == "HOLD" and note.startswith("BLOCKED") and "baseline" in note
-
-
-def test_missing_baseline_result_blocks_buy():
-    action, _ = final_action("BUY", "LOW", {"ml_up_probability": 70.0, "relative_strength_index": 50.0})
-    assert action == "HOLD"
-
-
-def test_untrusted_model_still_allows_sells():
-    assert rule_signal(report(30.0, beats_baseline=False)) == "SELL"
-    # Gemini's protective sell is kept even when the buy is blocked.
-    assert final_action("SELL", "HIGH", report(70.0, beats_baseline=False))[0] == "SELL"
-    assert final_action("HOLD", "LOW", report(50.0, beats_baseline=False)) == ("HOLD", None)

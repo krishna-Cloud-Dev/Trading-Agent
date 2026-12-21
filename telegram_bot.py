@@ -20,8 +20,8 @@ from TELEGRAM_CHAT_ID: anyone can message a bot, and everyone else is ignored.
 Commands:
     /status            account value, today's change, market and pause state, last run
     /positions         open positions with profit/loss
-    /settings          watchlist with take-profit / stop-loss %
-    /pause             no new orders at all (existing stop-loss / take-profit stay active)
+    /settings          watchlist and exit rules
+    /pause             no new orders at all (existing trailing stops stay active)
     /pause buys        no new buys; sells by the rules still happen
     /resume            trade normally again
     /help              this list
@@ -32,6 +32,8 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
+
+from risk_rules import TRAILING_STOP_PCT
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 MAX_MESSAGE_LENGTH = 4096  # Telegram's limit for one message
@@ -47,7 +49,7 @@ DISPLAY_TIMEZONE = os.getenv("BOT_TIMEZONE") or "Asia/Kolkata"
 BOT_COMMANDS = [
     ("status", "Account value, today's change, pause state"),
     ("positions", "Open positions with profit/loss"),
-    ("settings", "Watchlist with take-profit / stop-loss"),
+    ("settings", "Watchlist and exit rules"),
     ("pause", "Stop new orders (/pause buys: stop only buys)"),
     ("resume", "Trade normally again"),
     ("help", "List the commands"),
@@ -57,8 +59,8 @@ HELP_TEXT = (
     "Commands (answered within about 15 minutes, and at the start of every trading run):\n"
     "/status - account value, today's change, pause state, last run\n"
     "/positions - open positions with profit/loss\n"
-    "/settings - watchlist with take-profit / stop-loss %\n"
-    "/pause - no new orders at all (existing stop-loss / take-profit orders stay active)\n"
+    "/settings - watchlist and exit rules\n"
+    "/pause - no new orders at all (existing trailing stop orders stay active)\n"
     "/pause buys - no new buys; the bot can still sell\n"
     "/resume - trade normally again\n"
     "/help - this list"
@@ -257,7 +259,7 @@ def format_time(value, tz_name=DISPLAY_TIMEZONE):
 def describe_pause(mode):
     return {
         PAUSE_OFF: "Running (not paused)",
-        PAUSE_ALL: "PAUSED: no new orders (stop-loss / take-profit orders still active)",
+        PAUSE_ALL: "PAUSED: no new orders (trailing stop orders still active)",
         PAUSE_BUYS: "PAUSED for buys: no new buys, sells still allowed",
     }.get(mode, f"Unknown ({mode})")
 
@@ -309,12 +311,16 @@ def format_positions(positions):
     return "\n".join(lines)
 
 
+EXIT_RULE_TEXT = (f"Exits: a {TRAILING_STOP_PCT:g}% trailing stop, or a sell when the 20-day average drops below the 50-day. "
+                  "The saved take-profit / stop-loss % are no longer used.")
+
+
 def format_settings(settings, defaults):
     if not settings:
-        tp, sl = defaults
-        return f"No Supabase settings; using the default watchlist at {tp}% take-profit / {sl}% stop-loss."
-    lines = ["Watchlist (take-profit / stop-loss):"]
-    lines += [f"{symbol}: {tp}% / {sl}%" for symbol, (tp, sl) in sorted(settings.items())]
+        return f"No Supabase settings; using the default watchlist.\n{EXIT_RULE_TEXT}"
+    lines = ["Watchlist:"]
+    lines += [symbol for symbol in sorted(settings)]
+    lines.append(EXIT_RULE_TEXT)
     return "\n".join(lines)
 
 
@@ -342,8 +348,8 @@ def _set_pause(ctx, mode):
         return "Resumed. The next trading run will trade normally."
     if mode == PAUSE_BUYS:
         return ("Paused new buys. The bot can still sell by its rules, and existing "
-                "stop-loss / take-profit orders stay active. Send /resume to undo.")
-    return ("Paused. The bot will place no new orders. Existing stop-loss / take-profit "
+                "trailing stop orders stay active. Send /resume to undo.")
+    return ("Paused. The bot will place no new orders. Existing trailing stop "
             "orders at Alpaca stay active. Send /resume to undo.")
 
 
