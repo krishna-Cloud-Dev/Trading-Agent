@@ -1,7 +1,7 @@
 name: Backtest trading strategy
 
-# Replays the bot's rules (risk_rules.py) on real Yahoo prices, with and
-# without the ML gate, plus longer-holding trend rules, against buy-and-hold. Read-only: no secrets, no
+# Replays the bot's rules (risk_rules.py) on real Yahoo prices, plus other
+# trend and bracket rules, against buy-and-hold. Read-only: no secrets, no
 # orders. Runs on pull requests that touch the strategy, and from the
 # Actions tab with your own take-profit / stop-loss.
 on:
@@ -9,13 +9,12 @@ on:
     paths:
       - "backtest_strategy.py"
       - "risk_rules.py"
-      - "model_evaluation.py"
       - "get_stock_data.py"
       - ".github/workflows/backtest.yml"
   workflow_dispatch:
     inputs:
       period:
-        description: "Price history to download (the first ~2 years train the model)"
+        description: "Price history to download (the first ~2 years are warm-up)"
         default: "10y"
       take_profit:
         description: "Take-profit %"

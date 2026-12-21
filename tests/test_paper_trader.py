@@ -71,14 +71,12 @@ def gemini_says(action, risk="LOW"):
 
 @pytest.fixture
 def setup(monkeypatch, tmp_path):
-    def _setup(trend, gemini_action, risk="LOW", client=None, beats_baseline=True,
-               probability=50.0, rsi=50.0, last_trend_down_date=date(2026, 11, 2)):
+    def _setup(trend, gemini_action, risk="LOW", client=None, rsi=50.0,
+               last_trend_down_date=date(2026, 11, 2)):
         client = client or FakeTradingClient()
         report = {
             "symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0 if trend == "up" else 90.0,
-            "slow_average": 95.0, "relative_strength_index": rsi, "ml_up_probability": probability,
-            "ml_walk_forward_accuracy": 60.0, "ml_baseline_accuracy": 55.0,
-            "ml_folds_won": 6, "ml_folds_tested": 10, "ml_beats_baseline": beats_baseline,
+            "slow_average": 95.0, "relative_strength_index": rsi,
             "last_trend_down_date": last_trend_down_date,
         }
         monkeypatch.setattr(paper_trader, "trading_client", client)
@@ -99,8 +97,8 @@ def test_gemini_buy_in_a_downtrend_places_no_order(setup):
 
 
 def test_valid_buy_submits_market_buy_then_trailing_stop(setup):
-    # RSI 80, ML 10% and an untrusted model no longer block a buy in an uptrend.
-    client = setup("up", gemini_action="BUY", rsi=80.0, probability=10.0, beats_baseline=False)
+    # RSI 80 does not block a buy in an uptrend.
+    client = setup("up", gemini_action="BUY", rsi=80.0)
     paper_trader.run_agent_for_stock("AAPL", {"AAPL": (10.0, 5.0)})
     buy, stop = client.submitted
     assert buy.side == OrderSide.BUY and buy.qty == 200  # 20% of 100k at $100

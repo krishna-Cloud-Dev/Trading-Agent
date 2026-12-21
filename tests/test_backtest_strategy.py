@@ -6,8 +6,7 @@ import backtest_strategy as bt
 import risk_rules
 
 
-def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted=True,
-         fast=110.0, slow=100.0):
+def bars(closes, opens=None, highs=None, lows=None, rsi=50.0, fast=110.0, slow=100.0):
     """Hand-made signal rows in the shape prepare_signals returns.
 
     By default the 20-day average (fast) is above the 50-day (slow): an uptrend.
@@ -22,8 +21,6 @@ def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted
         "Fast_Average": fast,
         "Slow_Average": slow,
         "RSI": rsi,
-        "Up_Probability": prob,
-        "ML_Trusted": trusted,
     }, index=pandas.bdate_range("2024-01-01", periods=n))
     return data
 
@@ -31,7 +28,7 @@ def bars(closes, opens=None, highs=None, lows=None, prob=60.0, rsi=50.0, trusted
 def test_buy_fills_next_open_and_take_profit_closes_trade():
     # Day 0 signal BUY at close 100 -> TP 110 / SL 95; day 1 opens 100, day 2 high 111.
     data = bars([100, 100, 105, 105], highs=[100, 101, 111, 106], lows=[100, 99, 100, 104])
-    equity, trades = bt.run_backtest({"AAA": data}, "bot_without_ml_gate", slippage=0)
+    equity, trades = bt.run_backtest({"AAA": data}, "brackets_only", slippage=0)
     first = trades.iloc[0]
     assert first["entry_date"] == data.index[1]
     assert first["entry_price"] == 100
@@ -53,28 +50,18 @@ def test_stop_loss_wins_when_both_levels_hit_same_day_and_gaps_fill_at_open():
     assert trades.iloc[0]["exit_price"] == pytest.approx(90)  # gapped below the 95 stop
 
 
-def test_ml_gate_blocks_buys_when_model_not_trusted():
-    data = bars([100] * 10, trusted=False)
-    _, gated = bt.run_backtest({"AAA": data}, "bot_with_ml_gate")
-    _, ungated = bt.run_backtest({"AAA": data}, "bot_without_ml_gate")
-    assert len(gated) == 0
-    assert len(ungated) == 1
-
-
-def test_sell_signal_exits_at_next_open():
-    probs = [60, 60, 40, 40, 40]
-    data = bars([100, 100, 101, 102, 103], prob=probs)
-    _, trades = bt.run_backtest({"AAA": data}, "bot_without_ml_gate", slippage=0)
-    assert trades.iloc[0]["exit_reason"] == "sell_signal"
-    assert trades.iloc[0]["exit_date"] == data.index[3]
-    assert trades.iloc[0]["exit_price"] == 102
-
-
 def test_rsi_overbought_blocks_buys():
     data = bars([100] * 5, rsi=75.0)
     for strategy in bt.BRACKET_STRATEGIES:
         _, trades = bt.run_backtest({"AAA": data}, strategy)
         assert len(trades) == 0
+
+
+def test_brackets_only_never_sells_on_a_signal():
+    # The trend turns down, but only the brackets close a brackets_only trade.
+    data = bars([100] * 5, fast=[110, 110, 90, 90, 90])
+    _, trades = bt.run_backtest({"AAA": data}, "brackets_only", slippage=0)
+    assert list(trades["exit_reason"]) == ["still_open"]
 
 
 def test_total_invested_stays_within_bot_cap():
@@ -98,20 +85,7 @@ def test_buy_and_hold_twenty_percent_moves_a_fifth_as_much():
     assert fifth.iloc[-1] == pytest.approx(80_000 + 30_000)
 
 
-def test_point_in_time_trust_uses_only_earlier_folds():
-    # Model perfect in folds 1-4, then the answers flip: fold 5 is still
-    # trusted (judged on 1-4), fold 1-4 are not (too few earlier folds).
-    index = pandas.bdate_range("2024-01-01", periods=60 * 6)
-    target = numpy.tile([1, 0], len(index) // 2)
-    fold = numpy.repeat(numpy.arange(1, 7), 60)
-    prob = numpy.where(target == 1, 0.9, 0.1)
-    predictions = pandas.DataFrame({"Fold": fold, "Target": target, "Up_Probability": prob}, index=index)
-    trust = bt.point_in_time_trust(predictions)
-    assert [trust[f] for f in range(1, 5)] == [False] * 4
-    assert trust[5] is True
-
-
-def test_prepare_signals_is_out_of_sample_and_runs_end_to_end():
+def test_prepare_signals_skips_the_warm_up_and_runs_end_to_end():
     rng = numpy.random.default_rng(0)
     n = 900
     close = 100 * numpy.exp(numpy.cumsum(rng.normal(0.0005, 0.015, n)))
@@ -125,9 +99,10 @@ def test_prepare_signals_is_out_of_sample_and_runs_end_to_end():
     data = data.dropna()
 
     signals = bt.prepare_signals(data)
-    # First tested day comes after ~2 years of training rows.
-    assert len(signals) < len(data) - 500
-    assert signals["Up_Probability"].between(0, 100).all()
+    # First tested day comes after the ~2-year warm-up.
+    assert len(signals) == len(data) - bt.WARMUP_DAYS
+    assert signals.index[0] == data.index[bt.WARMUP_DAYS]
+    assert list(signals.columns) == ["Open", "High", "Low", "Close", "Fast_Average", "Slow_Average", "RSI"]
     summaries, _ = bt.run_all({"AAA": signals}, 10.0, 5.0)
     assert set(summaries) == set(bt.STRATEGIES) | {"buy_and_hold_100", "buy_and_hold_80"}
     print(bt.format_table(summaries))
@@ -188,15 +163,6 @@ def test_trailing_stop_must_be_a_sensible_percentage():
         bt.run_backtest({"AAA": bars([100] * 3)}, "trend_20_over_50_trailing", trailing_stop_pct=0)
 
 
-def test_trend_with_ml_needs_the_probability_to_buy_but_not_to_hold():
-    probs = [50, 60, 40, 40, 40]
-    data = bars([100] * 5, prob=probs)
-    _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50_ml", slippage=0)
-    assert len(trades) == 1
-    assert trades.iloc[0]["entry_date"] == data.index[2]   # day 1 had 60%
-    assert trades.iloc[0]["exit_reason"] == "still_open"   # low ML probability alone does not sell
-
-
 def test_close_over_50_sells_when_the_close_drops_below_the_50_day():
     data = bars([105, 105, 99, 99], slow=100.0)
     _, trades = bt.run_backtest({"AAA": data}, "close_over_50", slippage=0)
@@ -247,7 +213,7 @@ def test_intraday_trailing_stop_gap_fills_at_the_open_and_rebuys_after_a_new_cro
 
 
 def test_live_strategy_uses_the_bots_trend_signal():
-    row = {"Fast_Average": 101.0, "Slow_Average": 100.0, "Close": 100.0, "Up_Probability": 10.0, "RSI": 90.0}
+    row = {"Fast_Average": 101.0, "Slow_Average": 100.0, "Close": 100.0, "RSI": 90.0}
     assert bt.strategy_signal(bt.LIVE_STRATEGY, row) == risk_rules.trend_signal(101.0, 100.0) == "BUY"
     row["Fast_Average"] = 100.0
     assert bt.strategy_signal(bt.LIVE_STRATEGY, row) == "SELL"

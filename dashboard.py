@@ -11,7 +11,7 @@ from trading_agent import (
     get_recent_headlines,
     TradeDecision,
 )
-from risk_rules import final_action, is_valid_symbol
+from risk_rules import TRAILING_STOP_PCT, final_action, is_valid_symbol
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import GetOrdersRequest
 from alpaca.trading.enums import QueryOrderStatus
@@ -104,13 +104,13 @@ elif ticker:
         close_prices = data["Close"][ticker] if isinstance(data.columns, pd.MultiIndex) else data["Close"]
         st.line_chart(close_prices)
 
-        if st.button(f"Run AI + ML Analyzer on {ticker}", type="primary"):
+        if st.button(f"Run AI Analyzer on {ticker}", type="primary"):
             gemini_key = os.getenv("GEMINI_API_KEY")
             if not gemini_key:
                 st.error("Missing GEMINI_API_KEY. Add it to .env locally or Streamlit Secrets in the cloud.")
                 st.stop()
             try:
-                with st.spinner(f"Running ML model and Gemini news analysis for {ticker}..."):
+                with st.spinner(f"Running the trend check and Gemini news analysis for {ticker}..."):
                     report = analyze_stock(ticker)
                     news_headlines = get_recent_headlines(ticker)
                     response = generate_with_retry(
@@ -133,14 +133,12 @@ elif ticker:
             c1.metric("Gemini Decision", decision["action"])
             c2.metric("Bot Action (after rules)", bot_action)
             c3.metric("Risk Level", decision["risk_level"])
-            c4.metric("ML 5-Day Up Probability", f"{report['ml_up_probability']:.1f}%")
+            trend = "above" if report["fast_average"] > report["slow_average"] else "at or below"
+            c4.metric("20-day vs 50-day average", f"${report['fast_average']:.2f} / ${report['slow_average']:.2f}")
 
             st.caption(
-                f"ML track record (walk-forward, {report['ml_folds_tested']} test periods): "
-                f"right {report['ml_walk_forward_accuracy']}% of the time vs "
-                f"{report['ml_baseline_accuracy']}% for always guessing \"up\". "
-                + ("Beats the baseline." if report["ml_beats_baseline"] else "Does NOT beat the baseline.")
-                + " The bot now trades the 20/50-day trend with a 15% trailing stop, so this is for information only."
+                f"The 20-day average is {trend} the 50-day. The bot buys while it is above, "
+                f"sells when it drops to or below, and protects every position with a {TRAILING_STOP_PCT:g}% trailing stop."
             )
             st.info(f"**Gemini Reasoning:** {decision['reason']}")
             if override_note:

@@ -332,7 +332,7 @@ def test_paused_buys_block_a_valid_buy(monkeypatch, tmp_path):
     client = FakeTradingClient()
     report = {
         "symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0, "slow_average": 95.0,
-        "relative_strength_index": 50.0, "ml_up_probability": 70.0, "ml_beats_baseline": True,
+        "relative_strength_index": 50.0,
     }
     monkeypatch.setattr(paper_trader, "trading_client", client)
     monkeypatch.setattr(paper_trader, "analyze_stock", lambda symbol: report)
@@ -355,7 +355,7 @@ def test_paused_buys_still_sell(monkeypatch, tmp_path):
     client = FakeTradingClient(positions=[SimpleNamespace(symbol="AAPL", qty="10", market_value="1000")])
     report = {
         "symbol": "AAPL", "latest_close": 100.0, "fast_average": 90.0, "slow_average": 95.0,
-        "relative_strength_index": 50.0, "ml_up_probability": 30.0, "ml_beats_baseline": True,
+        "relative_strength_index": 50.0,
     }
     monkeypatch.setattr(paper_trader, "trading_client", client)
     monkeypatch.setattr(paper_trader, "analyze_stock", lambda symbol: report)

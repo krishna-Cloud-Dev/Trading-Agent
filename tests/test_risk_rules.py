@@ -45,9 +45,9 @@ def test_rule_signal(fast, slow, expected):
     assert trend_signal(fast, slow) == expected
 
 
-def test_ml_probability_no_longer_decides():
-    # A low ML probability or high RSI does not sell or block a buy.
-    up = {**UP, "ml_up_probability": 10.0, "relative_strength_index": 90.0, "ml_beats_baseline": False}
+def test_high_rsi_does_not_decide():
+    # A high RSI does not sell or block a buy.
+    up = {**UP, "relative_strength_index": 90.0}
     assert rule_signal(up) == "BUY"
     assert final_action("BUY", "LOW", up) == ("BUY", None)
 
