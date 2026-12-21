@@ -23,6 +23,9 @@ supabase_key = os.getenv("SUPABASE_KEY")
 st.set_page_config(page_title="Stock Risk Settings", layout="wide")
 st.title("Per-Stock Take-Profit & Stop-Loss Settings")
 st.caption("Changes saved here sync directly to your automated GitHub Actions trading bot.")
+st.info("The bot now trades the watchlist below with the 20/50-day trend rule and a 15% trailing stop. "
+        "The take-profit / stop-loss % here are no longer used for new trades; adding or removing "
+        "a stock still changes what the bot trades.")
 
 # Optional password gate: set SETTINGS_PASSWORD in .env or Streamlit Secrets.
 settings_password = os.getenv("SETTINGS_PASSWORD")

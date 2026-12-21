@@ -139,7 +139,8 @@ elif ticker:
                 f"ML track record (walk-forward, {report['ml_folds_tested']} test periods): "
                 f"right {report['ml_walk_forward_accuracy']}% of the time vs "
                 f"{report['ml_baseline_accuracy']}% for always guessing \"up\". "
-                + ("Beats the baseline." if report["ml_beats_baseline"] else "Does NOT beat the baseline, so the bot will not buy on it.")
+                + ("Beats the baseline." if report["ml_beats_baseline"] else "Does NOT beat the baseline.")
+                + " The bot now trades the 20/50-day trend with a 15% trailing stop, so this is for information only."
             )
             st.info(f"**Gemini Reasoning:** {decision['reason']}")
             if override_note:

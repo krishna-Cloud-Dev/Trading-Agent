@@ -37,9 +37,9 @@ def test_buy_fills_next_open_and_take_profit_closes_trade():
     assert first["entry_price"] == 100
     assert first["exit_reason"] == "take_profit"
     assert first["exit_price"] == pytest.approx(110)
-    # Sizing follows the bot: 5% of $100k cash -> $5,000 -> 50 shares at $100.
-    assert first["shares"] == 50
-    assert first["profit"] == pytest.approx(500)
+    # Sizing follows the bot: 20% of $100k -> $20,000 -> 200 shares at $100.
+    assert first["shares"] == 200
+    assert first["profit"] == pytest.approx(2000)
 
 
 def test_stop_loss_wins_when_both_levels_hit_same_day_and_gaps_fill_at_open():
@@ -80,7 +80,7 @@ def test_rsi_overbought_blocks_buys():
 def test_total_invested_stays_within_bot_cap():
     rng = numpy.random.default_rng(1)
     symbols = {}
-    for k in range(8):  # more stocks than the 20% cap can hold at 5% each
+    for k in range(8):  # more stocks than the 80% cap can hold at 20% each
         closes = 100 * numpy.exp(numpy.cumsum(rng.normal(0.001, 0.01, 300)))
         symbols[f"S{k}"] = bars(closes)
     equity, trades = bt.run_backtest(symbols, "brackets_only")
@@ -129,7 +129,7 @@ def test_prepare_signals_is_out_of_sample_and_runs_end_to_end():
     assert len(signals) < len(data) - 500
     assert signals["Up_Probability"].between(0, 100).all()
     summaries, _ = bt.run_all({"AAA": signals}, 10.0, 5.0)
-    assert set(summaries) == set(bt.STRATEGIES) | {"buy_and_hold_100", "buy_and_hold_20"}
+    assert set(summaries) == set(bt.STRATEGIES) | {"buy_and_hold_100", "buy_and_hold_80"}
     print(bt.format_table(summaries))
 
 
@@ -164,7 +164,7 @@ def test_trend_rule_never_buys_in_a_downtrend_or_without_averages():
 def test_trend_rule_ignores_rsi_and_uses_the_bot_sizing_caps():
     data = bars([100] * 5, rsi=80.0)
     _, trades = bt.run_backtest({"AAA": data}, "trend_20_over_50", slippage=0)
-    assert trades.iloc[0]["shares"] == 50  # 5% of $100k at $100, same cap as the bot
+    assert trades.iloc[0]["shares"] == 200  # 20% of $100k at $100, same cap as the bot
     assert trades.iloc[0]["exit_reason"] == "still_open"
 
 
@@ -216,3 +216,38 @@ def test_equal_sizing_can_be_fully_invested_but_never_overspends():
     assert capped.attrs["invested_fraction"].max() <= risk_rules.MAX_PORTFOLIO_FRACTION + 0.03
     with pytest.raises(ValueError):
         bt.run_backtest(symbols, "trend_20_over_50", sizing="everything")
+
+
+# ---------- The live rule: trend + Alpaca-style trailing stop ----------------
+
+def test_intraday_trailing_stop_follows_daily_highs_and_sells_during_the_day():
+    # Bought at the day-1 open of 100. Day 2's high of 130 raises the stop to
+    # 110.50; day 3's low of 108 hits it, so it sells at 110.50 that day.
+    closes = [100, 100, 125, 112, 112, 112]
+    highs = [100, 100, 130, 125, 112, 112]
+    lows = [100, 100, 118, 108, 112, 112]
+    data = bars(closes, highs=highs, lows=lows)
+    _, trades = bt.run_backtest({"AAA": data}, bt.LIVE_STRATEGY, slippage=0, trailing_stop_pct=15.0)
+    first = trades.iloc[0]
+    assert first["exit_reason"] == "trailing_stop"
+    assert first["exit_date"] == data.index[3]
+    assert first["exit_price"] == pytest.approx(110.5)
+    assert len(trades) == 1  # trend never broke, so no re-buy
+
+
+def test_intraday_trailing_stop_gap_fills_at_the_open_and_rebuys_after_a_new_cross():
+    closes = [100, 100, 80, 80, 80, 80, 80]
+    opens = [100, 100, 80, 80, 80, 80, 80]
+    fast = [110, 110, 110, 110, 90, 110, 110]  # breaks on day 4, back up on day 5
+    data = bars(closes, opens=opens, fast=fast)
+    _, trades = bt.run_backtest({"AAA": data}, bt.LIVE_STRATEGY, slippage=0, trailing_stop_pct=15.0)
+    assert list(trades["exit_reason"]) == ["trailing_stop", "still_open"]
+    assert trades.iloc[0]["exit_price"] == pytest.approx(80)  # gapped below the 85 stop
+    assert trades.iloc[1]["entry_date"] == data.index[6]
+
+
+def test_live_strategy_uses_the_bots_trend_signal():
+    row = {"Fast_Average": 101.0, "Slow_Average": 100.0, "Close": 100.0, "Up_Probability": 10.0, "RSI": 90.0}
+    assert bt.strategy_signal(bt.LIVE_STRATEGY, row) == risk_rules.trend_signal(101.0, 100.0) == "BUY"
+    row["Fast_Average"] = 100.0
+    assert bt.strategy_signal(bt.LIVE_STRATEGY, row) == "SELL"

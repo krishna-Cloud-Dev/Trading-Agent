@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import paper_trader
+from alpaca.trading.enums import OrderSide
 import telegram_bot as tb
 
 OWNER = "12345"
@@ -304,8 +305,9 @@ def test_no_positions():
 
 
 def test_settings_reply():
-    assert "AAPL: 12.0% / 4.0%" in tb.handle_command("settings", [], context(settings={"AAPL": (12.0, 4.0)}))
-    assert "default watchlist at 10.0%" in tb.handle_command("settings", [], context())
+    reply = tb.handle_command("settings", [], context(settings={"AAPL": (12.0, 4.0)}))
+    assert "AAPL" in reply and "15% trailing stop" in reply and "no longer used" in reply
+    assert "default watchlist" in tb.handle_command("settings", [], context())
 
 
 def test_unknown_command_shows_help():
@@ -344,7 +346,7 @@ def test_paused_buys_block_a_valid_buy(monkeypatch, tmp_path):
     assert "paused from Telegram" in (tmp_path / "trade_log.csv").read_text()
 
     paper_trader.run_agent_for_stock("AAPL", {}, buys_paused=False)
-    assert len(client.submitted) == 1
+    assert client.submitted[0].side == OrderSide.BUY
 
 
 def test_paused_buys_still_sell(monkeypatch, tmp_path):
@@ -352,7 +354,7 @@ def test_paused_buys_still_sell(monkeypatch, tmp_path):
 
     client = FakeTradingClient(positions=[SimpleNamespace(symbol="AAPL", qty="10", market_value="1000")])
     report = {
-        "symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0, "slow_average": 95.0,
+        "symbol": "AAPL", "latest_close": 100.0, "fast_average": 90.0, "slow_average": 95.0,
         "relative_strength_index": 50.0, "ml_up_probability": 30.0, "ml_beats_baseline": True,
     }
     monkeypatch.setattr(paper_trader, "trading_client", client)

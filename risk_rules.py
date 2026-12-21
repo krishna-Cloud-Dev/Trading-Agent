@@ -1,26 +1,48 @@
 """Deterministic trading and risk rules for the paper-trading bot.
 
 Everything here is plain Python with no network calls, so it can be tested.
-Gemini's answer is treated as advice: it can veto a BUY or ask for a
-protective SELL, but it can never make the bot buy when these rules say no.
+Gemini's answer is treated as advice: it can veto a BUY (or, when the trend
+is unknown, ask for a protective SELL), but it can never make the bot buy
+when these rules say no.
+
+The live rule is the trend rule that backtested best (backtest_strategy.py,
+trend_20_over_50_trailing): own a stock while its 20-day average is above
+its 50-day average, sell when it drops to or below it, and protect every
+position with a 15% trailing stop. After a trailing stop sells a stock, the
+bot waits for the 20-day average to dip to or below the 50-day before it
+buys that stock again, so it does not buy straight back into the same move.
+
+The ML up-probability thresholds below are the old buy/sell rule. They are
+kept for the backtest's comparison and the ML report, but no longer decide
+live trades.
 """
 
 import math
 import re
+from datetime import date, datetime
 
+# Old ML rule (backtest comparison only, see the module docstring).
 BUY_MIN_PROBABILITY = 55.0   # ML 5-day up probability (%) needed to buy
-SELL_MAX_PROBABILITY = 45.0  # at or below this the rules say sell
-RSI_OVERBOUGHT = 70.0        # no new buys at or above this RSI
+SELL_MAX_PROBABILITY = 45.0  # at or below this the old rules said sell
+RSI_OVERBOUGHT = 70.0        # old rule: no new buys at or above this RSI
+
+TRAILING_STOP_PCT = 15.0     # sell once the price falls this far below its high since buying
+TRAILING_STOP_RANGE = (1.0, 50.0)
 
 DEFAULT_TAKE_PROFIT_PCT = 10.0
 DEFAULT_STOP_LOSS_PCT = 5.0
-# Same bounds as the Streamlit settings page.
+# Old bracket exits, still used by the backtest's bracket strategies and kept
+# in the Supabase settings table. Same bounds as the Streamlit settings page.
 TAKE_PROFIT_RANGE = (1.0, 100.0)
 STOP_LOSS_RANGE = (1.0, 50.0)
 
-MAX_SYMBOL_FRACTION = 0.05     # max share of equity in one new symbol
-MAX_CASH_FRACTION = 0.05       # max share of cash spent on one buy
-MAX_PORTFOLIO_FRACTION = 0.20  # max total invested + pending buys
+# Raised from 5% / 5% / 20% (Dec 2026): at 20% in total the bot averaged only
+# 12-15% invested and earned about 4% a year in the backtest. With the default
+# four stocks, 20% each lets every stock in an uptrend be held at full size,
+# and 80% in total keeps a fifth of the account in cash.
+MAX_SYMBOL_FRACTION = 0.20     # max share of equity in one new symbol
+MAX_CASH_FRACTION = 0.95       # max share of cash spent on one buy (never borrow on margin)
+MAX_PORTFOLIO_FRACTION = 0.80  # max total invested + pending buys
 MAX_DAILY_LOSS_PCT = 3.0       # no new buys once equity is down this much today
 
 SYMBOL_PATTERN = re.compile(r"[A-Z][A-Z0-9.-]{0,9}")
@@ -30,63 +52,81 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def ml_model_trusted(market_report):
-    """True only if the walk-forward check says the model beats "stock goes up".
+def _as_date(value):
+    """A date (datetimes lose their time), or None."""
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, date) else None
 
-    Fails safe: a missing or unreadable result counts as not trusted.
+
+def trend_signal(fast_average, slow_average):
+    """BUY while the 20-day average is above the 50-day, SELL once it is not.
+
+    HOLD when either average is missing or not a number.
     """
-    return market_report.get("ml_beats_baseline") is True
-
-
-def _indicator_signal(market_report):
-    probability = market_report.get("ml_up_probability")
-    rsi = market_report.get("relative_strength_index")
-    if not _is_number(probability):
+    if not (_is_number(fast_average) and _is_number(slow_average)):
         return "HOLD"
-    if probability <= SELL_MAX_PROBABILITY:
-        return "SELL"
-    if probability >= BUY_MIN_PROBABILITY and _is_number(rsi) and rsi < RSI_OVERBOUGHT:
-        return "BUY"
-    return "HOLD"
+    return "BUY" if fast_average > slow_average else "SELL"
 
 
 def rule_signal(market_report):
-    """Return BUY, SELL or HOLD from the indicators alone.
+    """Return BUY, SELL or HOLD from the 20/50-day trend alone."""
+    return trend_signal(market_report.get("fast_average"), market_report.get("slow_average"))
 
-    A BUY also needs a model that beats the "stock goes up" baseline out of
-    sample. Sells stay allowed, since they only reduce risk.
+
+def waiting_for_new_trend(last_trailing_stop_date, last_trend_down_date):
+    """True if a trailing stop sold the stock and the trend has not reset since.
+
+    The trend resets when the 20-day average is at or below the 50-day on the
+    day of the stop or later. Both arguments are dates or None.
     """
-    signal = _indicator_signal(market_report)
-    if signal == "BUY" and not ml_model_trusted(market_report):
-        return "HOLD"
-    return signal
+    stop_date, trend_down_date = _as_date(last_trailing_stop_date), _as_date(last_trend_down_date)
+    if stop_date is None:
+        return False
+    if trend_down_date is None:
+        return True
+    return trend_down_date < stop_date
 
 
-def final_action(llm_action, llm_risk_level, market_report):
+def final_action(llm_action, llm_risk_level, market_report, wait_for_new_trend=False):
     """Combine the rules with Gemini's advice.
 
     Returns (action, note). note explains any override, or is None.
+    While the trend is up, the trailing stop is the only early exit: Gemini
+    can veto a new buy but not sell a position the trend still supports.
     """
     llm_action = (llm_action or "").upper()
     llm_risk_level = (llm_risk_level or "").upper()
     rule = rule_signal(market_report)
-    if rule == "HOLD" and llm_action != "SELL" and _indicator_signal(market_report) == "BUY":
-        return "HOLD", "BLOCKED: ML model does not beat the 'stock goes up' baseline"
 
     if rule == "SELL":
-        return "SELL", None if llm_action == "SELL" else "Rules require SELL (ML probability at or below threshold)"
+        return "SELL", None if llm_action == "SELL" else "Rules require SELL (20-day average at or below the 50-day)"
     if rule == "BUY":
+        if wait_for_new_trend:
+            return "HOLD", ("BLOCKED: a trailing stop sold this stock; waiting for the 20-day average "
+                            "to dip to the 50-day before buying again")
         if llm_action != "BUY":
             return "HOLD", f"Gemini did not confirm BUY (said {llm_action or 'nothing'})"
         if llm_risk_level == "HIGH":
             return "HOLD", "BLOCKED: Risk Manager stopped HIGH risk trade"
         return "BUY", None
-    # Rules say HOLD: Gemini may only de-risk, never open a position.
+    # Trend unknown (missing averages): Gemini may only de-risk, never open a position.
     if llm_action == "SELL":
         return "SELL", "Protective SELL requested by Gemini"
     if llm_action == "BUY":
         return "HOLD", "BLOCKED: Gemini BUY does not meet the rules"
     return "HOLD", None
+
+
+def validate_trailing_stop(trail_pct):
+    """Return the trailing stop % as a float, or raise ValueError if out of range."""
+    try:
+        trail = float(trail_pct)
+    except (TypeError, ValueError):
+        raise ValueError(f"Trailing stop must be a number, got {trail_pct!r}")
+    if not (math.isfinite(trail) and TRAILING_STOP_RANGE[0] <= trail <= TRAILING_STOP_RANGE[1]):
+        raise ValueError(f"Trailing stop {trail}% outside {TRAILING_STOP_RANGE}")
+    return trail
 
 
 def calculate_shares_to_buy(price, cash, equity, held_value, pending_buy_value=0.0,

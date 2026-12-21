@@ -1,12 +1,17 @@
 """Backtest the bot's own trading rules on historical daily prices.
 
-The simulation reuses the bot's rule functions from risk_rules.py (signals,
-position sizing, daily loss limit, take-profit / stop-loss brackets), so it
-tests what the bot actually does rather than a look-alike.
+The simulation reuses the bot's rule functions from risk_rules.py (trend
+signal, position sizing, daily loss limit, take-profit / stop-loss brackets),
+so it tests what the bot actually does rather than a look-alike.
 
 Strategies compared on one shared paper account:
 
-- bot_with_ml_gate: the bot as it runs today. BUY needs ML probability >= 55%,
+- trend_20_over_50_trailing_intraday: the live bot since Dec 2026. The
+  20/50-day trend rule below, with a trailing stop that works like Alpaca's:
+  it follows the highest price since buying (each day's high) and sells
+  during the day as soon as the low touches the stop. A gap below the stop
+  fills at the open. Then it waits for a fresh 20-over-50 cross to buy again.
+- bot_with_ml_gate: the bot as it ran until Dec 2026. BUY needs ML probability >= 55%,
   RSI < 70 AND a model that beats "the stock goes up" on the walk-forward
   test. SELL when ML probability <= 45%. Brackets close trades at TP / SL.
 - bot_without_ml_gate: the same rules with the "model beats baseline" check
@@ -23,10 +28,10 @@ Strategies compared on one shared paper account:
   probability >= 55% (no "beats baseline" gate). Exits on the cross down.
 - close_over_50: hold while the close is above the 50-day average. Reacts
   faster than the 20/50 cross, but is shaken out more often.
-- buy_and_hold_100 / buy_and_hold_20: split the account equally across the
-  stocks on day one and hold. The 20% version invests only 20% (the bot's
-  cap on total invested money), so it shows what the same exposure earns
-  with no trading at all.
+- buy_and_hold_100 / buy_and_hold_<cap>: split the account equally across
+  the stocks on day one and hold. The second invests only the bot's cap on
+  total invested money (MAX_PORTFOLIO_FRACTION), so it shows what the same
+  exposure earns with no trading at all.
 
 Honesty rules:
 - ML probabilities are out of sample: each day's probability comes from a
@@ -40,11 +45,11 @@ Honesty rules:
   A gap through a level fills at the open.
 
 Sizing: by default every strategy uses the bot's caps from risk_rules.py
-(5% of equity per stock, 20% of the account in total). With sizing="equal"
+(MAX_SYMBOL_FRACTION per stock, MAX_PORTFOLIO_FRACTION of the account in total). With sizing="equal"
 each stock may take an equal share of the whole account instead, which shows
 what a rule earns when it is allowed to be fully invested; compare that with
-buy_and_hold_100. The trend rules exist only in this backtest: the live bot
-does not use them.
+buy_and_hold_100. Of the trend rules, the live bot uses
+trend_20_over_50_trailing_intraday; the others exist only in this backtest.
 
 Not simulated: Gemini (assumed to always agree with a rule BUY and never ask
 for a protective sell, so the bot's buys here are an upper bound), news,
@@ -74,11 +79,13 @@ STARTING_CASH = 100_000.0     # Alpaca paper accounts start with $100,000
 SLIPPAGE = 0.0005             # 0.05% worse price on market and stop fills
 TRADING_DAYS_PER_YEAR = 252
 
-DEFAULT_TRAILING_STOP_PCT = 15.0   # trend_20_over_50_trailing: sell this far below the peak close
 EQUAL_WEIGHT_BUFFER = 0.98         # sizing="equal" leaves 2% room for the next open's gap
 
 BRACKET_STRATEGIES = ["bot_with_ml_gate", "bot_without_ml_gate", "brackets_only"]
-TREND_STRATEGIES = ["trend_20_over_50", "trend_20_over_50_trailing", "trend_20_over_50_ml", "close_over_50"]
+LIVE_STRATEGY = "trend_20_over_50_trailing_intraday"
+TREND_STRATEGIES = [LIVE_STRATEGY, "trend_20_over_50", "trend_20_over_50_trailing", "trend_20_over_50_ml",
+                    "close_over_50"]
+TRAILING_STRATEGIES = {"trend_20_over_50_trailing", LIVE_STRATEGY}
 STRATEGIES = BRACKET_STRATEGIES + TREND_STRATEGIES
 SIZINGS = ["bot", "equal"]
 
@@ -138,32 +145,50 @@ def _above(value, level):
     return value > level
 
 
+def _number(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(value) else value
+
+
+def ml_rule_signal(probability, rsi, model_trusted):
+    """The bot's old rule (until Dec 2026): BUY, SELL or HOLD from the ML probability.
+
+    BUY needs probability >= 55%, RSI < 70 and a trusted model; SELL at <= 45%.
+    """
+    probability, rsi = _number(probability), _number(rsi)
+    if probability is None:
+        return "HOLD"
+    if probability <= risk_rules.SELL_MAX_PROBABILITY:
+        return "SELL"
+    if (probability >= risk_rules.BUY_MIN_PROBABILITY and rsi is not None
+            and rsi < risk_rules.RSI_OVERBOUGHT and model_trusted):
+        return "BUY"
+    return "HOLD"
+
+
 def strategy_signal(strategy, row):
     """BUY, SELL or HOLD for one stock on one day.
 
-    Bracket strategies use the bot's rules. Trend strategies say BUY while
-    the trend is up and SELL once it is not (HOLD if an average is missing).
+    Trend strategies say BUY while the trend is up and SELL once it is not
+    (HOLD if an average is missing); the 20/50 ones use the live bot's
+    risk_rules.trend_signal. Bracket strategies use the old ML rule.
     """
     if strategy in TREND_STRATEGIES:
         if strategy == "close_over_50":
             up = _above(row["Close"], row["Slow_Average"])
+            signal = "HOLD" if up is None else ("BUY" if up else "SELL")
         else:
-            up = _above(row["Fast_Average"], row["Slow_Average"])
-        if up is None:
-            return "HOLD"
-        if not up:
-            return "SELL"
-        if strategy == "trend_20_over_50_ml":
+            signal = risk_rules.trend_signal(_number(row["Fast_Average"]), _number(row["Slow_Average"]))
+        if signal == "BUY" and strategy == "trend_20_over_50_ml":
             return "BUY" if float(row["Up_Probability"]) >= risk_rules.BUY_MIN_PROBABILITY else "HOLD"
-        return "BUY"
+        return signal
     if strategy == "brackets_only":
         return "BUY" if row["RSI"] < risk_rules.RSI_OVERBOUGHT else "HOLD"
-    report = {
-        "ml_up_probability": float(row["Up_Probability"]),
-        "relative_strength_index": float(row["RSI"]),
-        "ml_beats_baseline": bool(row["ML_Trusted"]) if strategy == "bot_with_ml_gate" else True,
-    }
-    return risk_rules.rule_signal(report)
+    trusted = bool(row["ML_Trusted"]) if strategy == "bot_with_ml_gate" else True
+    return ml_rule_signal(row["Up_Probability"], row["RSI"], trusted)
 
 
 # ---------- Simulation ----------------------------------------------------
@@ -188,20 +213,23 @@ def shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, sy
 
 def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT_TAKE_PROFIT_PCT,
                  stop_loss_pct=risk_rules.DEFAULT_STOP_LOSS_PCT, starting_cash=STARTING_CASH,
-                 slippage=SLIPPAGE, trailing_stop_pct=DEFAULT_TRAILING_STOP_PCT, sizing="bot"):
+                 slippage=SLIPPAGE, trailing_stop_pct=risk_rules.TRAILING_STOP_PCT, sizing="bot"):
     """Simulate one strategy on one account. Returns (equity Series, trades DataFrame).
 
     take_profit_pct / stop_loss_pct are either numbers or {symbol: number};
-    they apply only to the bracket strategies. trailing_stop_pct applies only
-    to trend_20_over_50_trailing, and is checked on closes (the sell fills at
-    the next open, like every other signal).
+    they apply only to the bracket strategies. trailing_stop_pct applies to
+    the two trailing strategies: trend_20_over_50_trailing checks it on
+    closes (the sell fills at the next open, like every other signal);
+    trend_20_over_50_trailing_intraday checks it during the day, as Alpaca's
+    trailing stop order does.
     """
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy {strategy!r}")
     if sizing not in SIZINGS:
         raise ValueError(f"Unknown sizing {sizing!r}")
     uses_brackets = strategy in BRACKET_STRATEGIES
-    uses_trailing = strategy == "trend_20_over_50_trailing"
+    uses_trailing = strategy in TRAILING_STRATEGIES
+    trailing_intraday = strategy == LIVE_STRATEGY
     if uses_trailing and not (0 < trailing_stop_pct < 100):
         raise ValueError(f"Trailing stop {trailing_stop_pct}% must be between 0 and 100")
     dates = _common_dates(signals_by_symbol)
@@ -258,6 +286,20 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
             elif bar["High"] >= position["tp"]:
                 close_trade(symbol, date, max(bar["Open"], position["tp"]), "take_profit")
 
+        # 2b. During the day: Alpaca-style trailing stop. The stop follows the
+        # highest price seen; the low is checked against the stop set by
+        # earlier days (and the entry fill), then today's high raises it. That
+        # assumes the worst order when a day has both a new high and a drop.
+        for symbol in list(positions) if trailing_intraday else []:
+            bar = data[symbol].loc[date]
+            position = positions[symbol]
+            stop = position["peak"] * (1 - trailing_stop_pct / 100)
+            if bar["Low"] <= stop:
+                close_trade(symbol, date, min(bar["Open"], stop) * (1 - slippage), "trailing_stop")
+                wait_for_new_trend.add(symbol)
+            else:
+                position["peak"] = max(position["peak"], float(bar["High"]))
+
         # 3. Close: value the account, then decide tomorrow's orders.
         held_value = sum(p["shares"] * data[s].at[date, "Close"] for s, p in positions.items())
         equity = cash + held_value
@@ -274,7 +316,7 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
             signal = strategy_signal(strategy, row)
             if signal == "SELL":
                 wait_for_new_trend.discard(symbol)
-            if symbol in positions and uses_trailing:
+            if symbol in positions and uses_trailing and not trailing_intraday:
                 position = positions[symbol]
                 position["peak"] = max(position["peak"], float(row["Close"]))
                 if signal != "SELL" and row["Close"] <= position["peak"] * (1 - trailing_stop_pct / 100):
@@ -383,7 +425,7 @@ def per_symbol_table(trades):
 
 
 def run_all(signals_by_symbol, take_profit_pct, stop_loss_pct,
-            trailing_stop_pct=DEFAULT_TRAILING_STOP_PCT, sizing="bot", strategies=None):
+            trailing_stop_pct=risk_rules.TRAILING_STOP_PCT, sizing="bot", strategies=None):
     """Strategies plus both buy-and-hold benchmarks. Returns (summaries, trades by strategy)."""
     summaries, all_trades = {}, {}
     for strategy in strategies or STRATEGIES:
@@ -403,8 +445,8 @@ def main(argv=None):
     parser.add_argument("--period", default="10y", help="Yahoo history to download (the first ~2 years train the model)")
     parser.add_argument("--take-profit", type=float, default=risk_rules.DEFAULT_TAKE_PROFIT_PCT)
     parser.add_argument("--stop-loss", type=float, default=risk_rules.DEFAULT_STOP_LOSS_PCT)
-    parser.add_argument("--trailing-stop", type=float, default=DEFAULT_TRAILING_STOP_PCT,
-                        help="Trailing stop %% for trend_20_over_50_trailing")
+    parser.add_argument("--trailing-stop", type=float, default=risk_rules.TRAILING_STOP_PCT,
+                        help="Trailing stop %% for the two trailing-stop trend rules")
     parser.add_argument("--grid", action="store_true",
                         help="Also try other take-profit / stop-loss pairs and trailing stops")
     parser.add_argument("--trades-csv", help="Write every simulated trade to this CSV file")
@@ -424,8 +466,9 @@ def main(argv=None):
     dates = _common_dates(signals_by_symbol)
     print(f"\nBacktest {dates[0].date()} to {dates[-1].date()} ({len(dates)} trading days), "
           f"${STARTING_CASH:,.0f} start, TP {args.take_profit:g}% / SL {args.stop_loss:g}% (bracket rules), "
-          f"trailing stop {args.trailing_stop:g}% (trend_20_over_50_trailing)\n")
-    print("With the bot's sizing caps (5% per stock, 20% in total):")
+          f"trailing stop {args.trailing_stop:g}% (trailing-stop trend rules)\n")
+    print(f"With the bot's sizing caps ({risk_rules.MAX_SYMBOL_FRACTION:.0%} per stock, "
+          f"{risk_rules.MAX_PORTFOLIO_FRACTION:.0%} in total). The live bot is {LIVE_STRATEGY}:")
     summaries, all_trades = run_all(signals_by_symbol, args.take_profit, args.stop_loss, args.trailing_stop)
     print(format_table(summaries))
     for strategy in STRATEGIES:
@@ -455,13 +498,14 @@ def main(argv=None):
                              f"{_fmt(s['win_rate_pct'], '.0f')}")
             print(f"{f'{tp:g}/{sl:g}':<10}" + "".join(f"{c:>30}" for c in cells))
 
-        print("\nOther trailing stops for trend_20_over_50_trailing (yearly return % / worst drop % / win %):")
-        print(f"{'trail %':<10}" + "".join(f"{s + ' sizing':>30}" for s in SIZINGS))
+        print("\nOther trailing stops (yearly return % / worst drop % / win %):")
+        columns = [(strategy, sizing) for strategy in ("trend_20_over_50_trailing", LIVE_STRATEGY) for sizing in SIZINGS]
+        print(f"{'trail %':<10}" + "".join(f"{('intraday' if st == LIVE_STRATEGY else 'on closes') + ', ' + sz + ' sizing':>30}"
+                                           for st, sz in columns))
         for trail in (5.0, 8.0, 10.0, 15.0, 20.0, 25.0):
             cells = []
-            for sizing in SIZINGS:
-                equity, trades = run_backtest(signals_by_symbol, "trend_20_over_50_trailing",
-                                              trailing_stop_pct=trail, sizing=sizing)
+            for strategy, sizing in columns:
+                equity, trades = run_backtest(signals_by_symbol, strategy, trailing_stop_pct=trail, sizing=sizing)
                 s = summarize(equity, trades)
                 cells.append(f"{_fmt(s['yearly_return_pct'], '+.1f')} / {_fmt(s['max_drawdown_pct'], '.1f')} / "
                              f"{_fmt(s['win_rate_pct'], '.0f')}")

@@ -7,8 +7,8 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
 
 1. **GitHub Actions** (`.github/workflows/daily_trade.yml`) runs on weekdays at 14:37 UTC.
    It installs dependencies, runs the safety tests, then runs `paper_trader.py`.
-2. `paper_trader.py` loads the watchlist and per-stock take-profit / stop-loss % from the
-   Supabase `stock_settings` table (defaults: AAPL, MSFT, NVDA, GOOGL at 10% / 5%).
+2. `paper_trader.py` loads the watchlist from the Supabase `stock_settings` table (default:
+   AAPL, MSFT, NVDA, GOOGL). Its take-profit / stop-loss % are no longer used by the live bot.
 3. If Alpaca's market clock says the market is closed, no orders are placed.
 4. For each stock, `trading_agent.analyze_stock` downloads 5 years of prices (yfinance),
    computes 20/50-day averages and RSI, and trains a RandomForest for a 5-day up probability.
@@ -17,14 +17,22 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
    uses a test-period price). The model must beat always guessing "the stock goes up" by at
    least 3 percentage points overall and in at least half of the test periods.
 5. Gemini reviews the numbers and recent headlines and returns BUY / SELL / HOLD with a risk level.
-6. **`risk_rules.py` has the final say** (Gemini can only veto a buy or ask for a protective sell):
-   - BUY only if the ML model beats the "stock goes up" baseline, ML probability ≥ 55%,
-     RSI < 70, Gemini agrees and risk is not HIGH
-   - SELL if ML probability ≤ 45%
-   - Max 5% of equity per new stock, 5% of cash per buy, 20% of equity invested in total
+6. **`risk_rules.py` has the final say** (Gemini can only veto a buy). Since Dec 2026 the bot
+   follows the rule that backtested best (`trend_20_over_50_trailing_intraday` in the backtest):
+   - BUY when the 20-day average is above the 50-day average, Gemini agrees and risk is not HIGH
+   - SELL when the 20-day average drops to or below the 50-day average
+   - Every position has a 15% trailing stop at Alpaca (sells once the price falls 15% below its
+     high since buying). After a trailing stop, the bot waits for the 20-day average to dip to
+     the 50-day before buying that stock again
+   - Max 20% of equity per new stock, 80% of equity invested in total, never more than 95% of cash
    - No new buys once the account is down 3% or more today
-7. Buys are bracket orders (take-profit + stop-loss). Sells cancel the bracket, confirm the
-   cancel, then close the position; a failed sell sends an "ACTION NEEDED" Telegram alert.
+   - The ML probability and its walk-forward check are still reported and logged, but no longer
+     decide trades (they never beat "the stock goes up" in the backtest)
+7. Buys are market orders; once filled, the bot places the trailing stop. At the end of every run
+   it checks every open position: one without a trailing stop (a late fill, or a position from the
+   old take-profit / stop-loss brackets) gets its old exit orders cancelled and a trailing stop
+   placed. Sells cancel the trailing stop, confirm the cancel, then close the position; a failed
+   sell or a missing trailing stop sends an "ACTION NEEDED" Telegram alert.
 8. Decisions are written to `trade_log.csv`, saved as a run artifact in GitHub Actions, and to
    the Supabase `trade_decisions` table.
 9. At the end of every run, `trade_history.py` copies every filled Alpaca order (including
