@@ -127,6 +127,9 @@ create table if not exists bot_control (
   value text not null,
   updated_at timestamptz not null default now()
 );
+-- New Supabase projects don't give the API roles access to tables made in the SQL editor,
+-- so the bot gets "permission denied" without this line:
+grant select, insert, update on public.bot_control to service_role;
 -- If SUPABASE_KEY is the anon key and row level security is on, allow the bot to use it,
 -- the same way stock_settings is set up:
 -- alter table bot_control enable row level security;

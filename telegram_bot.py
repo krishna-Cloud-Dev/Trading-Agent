@@ -158,6 +158,14 @@ class ControlStoreError(Exception):
     pass
 
 
+def _describe(exc):
+    """'APIError 42501: permission denied for table bot_control' (no keys in it)."""
+    code = getattr(exc, "code", None)
+    message = getattr(exc, "message", None)
+    detail = " ".join(str(part) for part in (code, message) if part)
+    return f"{type(exc).__name__} {detail}".strip()[:200] if detail else type(exc).__name__
+
+
 def _missing_table(exc):
     text = str(exc)
     return "PGRST205" in text or "42P01" in text or "does not exist" in text \
@@ -183,7 +191,7 @@ class ControlStore:
         except Exception as exc:
             if _missing_table(exc):
                 raise ControlStoreError(f"table '{CONTROL_TABLE}' does not exist yet") from None
-            raise ControlStoreError(f"read failed ({type(exc).__name__})") from None
+            raise ControlStoreError(f"read failed ({_describe(exc)})") from None
         return rows[0] if rows else None
 
     def set(self, key, value):
@@ -195,7 +203,7 @@ class ControlStore:
         except Exception as exc:
             if _missing_table(exc):
                 raise ControlStoreError(f"table '{CONTROL_TABLE}' does not exist yet") from None
-            raise ControlStoreError(f"save failed ({type(exc).__name__})") from None
+            raise ControlStoreError(f"save failed ({_describe(exc)})") from None
 
     def pause_mode(self):
         """Current pause mode. Raises ControlStoreError if it can't be read."""

@@ -364,3 +364,12 @@ def test_paused_buys_still_sell(monkeypatch, tmp_path):
 
     paper_trader.run_agent_for_stock("AAPL", {}, buys_paused=True)
     assert client.closed == ["AAPL"]
+
+
+def test_read_error_names_the_database_reason():
+    class APIError(Exception):
+        code, message = "42501", "permission denied for table bot_control"
+
+    mode, warning = tb.ControlStore(FakeSupabase(error=APIError())).pause_mode_for_trading()
+    assert mode == tb.PAUSE_BUYS
+    assert "42501 permission denied for table bot_control" in warning
