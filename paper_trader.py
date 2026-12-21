@@ -250,22 +250,20 @@ def log_trade_decision(market_report, decision, execution_status, filename="trad
         writer = csv.writer(file)
         if not file_exists:
             writer.writerow([
-                "Timestamp", "Symbol", "Price", "ML_Up_Probability",
+                "Timestamp", "Symbol", "Price",
                 "Action", "Risk_Level", "Execution_Status", "Reason",
-                "ML_Walk_Forward_Accuracy", "ML_Baseline_Accuracy", "ML_Beats_Baseline",
+                "Fast_Average_20", "Slow_Average_50",
             ])
         writer.writerow([
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             market_report["symbol"],
             market_report["latest_close"],
-            market_report["ml_up_probability"],
             decision["action"],
             decision["risk_level"],
             execution_status,
             decision["reason"],
-            market_report.get("ml_walk_forward_accuracy"),
-            market_report.get("ml_baseline_accuracy"),
-            market_report.get("ml_beats_baseline"),
+            market_report.get("fast_average"),
+            market_report.get("slow_average"),
         ])
 
 
@@ -280,13 +278,6 @@ def run_agent_for_stock(symbol, stock_settings, buys_paused=False):
 
     market_report = analyze_stock(symbol)
     news_headlines = get_recent_headlines(symbol)
-    print(
-        f"ML walk-forward check: {market_report.get('ml_walk_forward_accuracy')}% right vs "
-        f"{market_report.get('ml_baseline_accuracy')}% for always 'up', won "
-        f"{market_report.get('ml_folds_won')}/{market_report.get('ml_folds_tested')} test periods -> "
-        f"{'beats' if market_report.get('ml_beats_baseline') is True else 'does NOT beat'} baseline"
-    )
-
     print(
         f"Cash Available: ${available_cash:,.2f} | Owned ({symbol}): {owned_shares} | "
         f"Pending Buy: {has_pending_buy} | Open Orders: {len(open_orders)}"

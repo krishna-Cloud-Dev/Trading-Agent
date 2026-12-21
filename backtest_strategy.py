@@ -11,21 +11,14 @@ Strategies compared on one shared paper account:
   it follows the highest price since buying (each day's high) and sells
   during the day as soon as the low touches the stop. A gap below the stop
   fills at the open. Then it waits for a fresh 20-over-50 cross to buy again.
-- bot_with_ml_gate: the bot as it ran until Dec 2026. BUY needs ML probability >= 55%,
-  RSI < 70 AND a model that beats "the stock goes up" on the walk-forward
-  test. SELL when ML probability <= 45%. Brackets close trades at TP / SL.
-- bot_without_ml_gate: the same rules with the "model beats baseline" check
-  removed, so buys follow the ML probability even when it has no proven edge.
-- brackets_only: no ML at all. Buy whenever a stock is not held and RSI < 70;
-  the only exits are the take-profit and stop-loss brackets.
+- brackets_only: buy whenever a stock is not held and RSI < 70; the only
+  exits are the take-profit and stop-loss brackets (the bot's old exits).
 - trend_20_over_50: hold a stock while its 20-day average is above its
   50-day average. Buy when the 20-day is above the 50-day, sell when it
   drops to or below it. No take-profit, no fixed stop-loss.
 - trend_20_over_50_trailing: the same, plus a trailing stop: sell when the
   close falls the trailing-stop % below the highest close since buying.
   After a trailing stop it waits for a fresh 20-over-50 cross to buy again.
-- trend_20_over_50_ml: the trend rule, but a buy also needs the ML up
-  probability >= 55% (no "beats baseline" gate). Exits on the cross down.
 - close_over_50: hold while the close is above the 50-day average. Reacts
   faster than the 20/50 cross, but is shaken out more often.
 - buy_and_hold_100 / buy_and_hold_<cap>: split the account equally across
@@ -33,11 +26,14 @@ Strategies compared on one shared paper account:
   total invested money (MAX_PORTFOLIO_FRACTION), so it shows what the same
   exposure earns with no trading at all.
 
+The ML model (a RandomForest 5-day up probability) was removed in Dec 2026:
+out of sample it never beat always guessing "up", and as a buy gate or an
+extra buy filter it added nothing over these rules.
+
 Honesty rules:
-- ML probabilities are out of sample: each day's probability comes from a
-  model trained only on earlier rows (model_evaluation.walk_forward_predictions).
-- "Model beats baseline" on a day uses only test periods whose answers were
-  already known on that day.
+- The first WARMUP_DAYS rows are skipped, so the test window starts about
+  two years in (the same window as earlier backtests, which used those years
+  to train the ML model).
 - Decisions use a day's close; orders fill at the next day's open (with a
   small slippage). The live bot runs near 9:37 ET, so this is close to real.
 - A bracket checks each day's high and low. If both the take-profit and the
@@ -64,27 +60,21 @@ import math
 import pandas
 
 import risk_rules
-from model_evaluation import (
-    HORIZON_DAYS,
-    MIN_FOLDS,
-    add_features_and_target,
-    labeled_rows,
-    make_model,
-    score_predictions,
-    walk_forward_predictions,
-)
 
 DEFAULT_SYMBOLS = ["AAPL", "MSFT", "NVDA", "GOOGL"]
 STARTING_CASH = 100_000.0     # Alpaca paper accounts start with $100,000
 SLIPPAGE = 0.0005             # 0.05% worse price on market and stop fills
 TRADING_DAYS_PER_YEAR = 252
+# Rows skipped before the test window: about 2 years. Matches the first test
+# day of backtests from before the ML model was removed (10 rows for its
+# volatility input, 504 training rows and a 5-day gap).
+WARMUP_DAYS = 519
 
 EQUAL_WEIGHT_BUFFER = 0.98         # sizing="equal" leaves 2% room for the next open's gap
 
-BRACKET_STRATEGIES = ["bot_with_ml_gate", "bot_without_ml_gate", "brackets_only"]
+BRACKET_STRATEGIES = ["brackets_only"]
 LIVE_STRATEGY = "trend_20_over_50_trailing_intraday"
-TREND_STRATEGIES = [LIVE_STRATEGY, "trend_20_over_50", "trend_20_over_50_trailing", "trend_20_over_50_ml",
-                    "close_over_50"]
+TREND_STRATEGIES = [LIVE_STRATEGY, "trend_20_over_50", "trend_20_over_50_trailing", "close_over_50"]
 TRAILING_STRATEGIES = {"trend_20_over_50_trailing", LIVE_STRATEGY}
 STRATEGIES = BRACKET_STRATEGIES + TREND_STRATEGIES
 SIZINGS = ["bot", "equal"]
@@ -92,46 +82,20 @@ SIZINGS = ["bot", "equal"]
 
 # ---------- Signals -------------------------------------------------------
 
-def point_in_time_trust(predictions):
-    """For each fold, whether the model beat the baseline using only earlier folds.
-
-    At the start of fold k, the last HORIZON_DAYS rows of fold k-1 have no
-    known answer yet, so they are left out of the score.
-    Returns {fold: bool}.
-    """
-    trust = {}
-    folds = sorted(predictions["Fold"].unique())
-    for fold in folds:
-        known = predictions[predictions["Fold"] < fold]
-        if len(known) > HORIZON_DAYS:
-            known = known.iloc[:-HORIZON_DAYS]
-        trusted = False
-        if known["Fold"].nunique() >= MIN_FOLDS:
-            trusted = score_predictions(known)["beats_baseline"]
-        trust[int(fold)] = bool(trusted)
-    return trust
-
-
-def prepare_signals(stock_data, model_factory=make_model):
+def prepare_signals(stock_data, warmup_days=WARMUP_DAYS):
     """Daily rows the backtest trades on, for one stock.
 
     stock_data comes from get_stock_indicators (Open/High/Low/Close plus
-    Fast_Average, Slow_Average, Relative_Strength_Index). Returns only the
-    rows that have an out-of-sample ML probability, with columns Open, High,
-    Low, Close, Fast_Average (20-day), Slow_Average (50-day), RSI,
-    Up_Probability (0-100) and ML_Trusted. The averages only use closes up
-    to that day, so they are known at the close the decision is made on.
+    Fast_Average, Slow_Average, Relative_Strength_Index). Returns the rows
+    after the first warmup_days, with columns Open, High, Low, Close,
+    Fast_Average (20-day), Slow_Average (50-day) and RSI. The averages only
+    use closes up to that day, so they are known at the close the decision
+    is made on.
     """
-    rows = labeled_rows(add_features_and_target(stock_data))
-    predictions = walk_forward_predictions(rows, model_factory)
-    trust = point_in_time_trust(predictions)
-    signals = stock_data.loc[predictions.index, ["Open", "High", "Low", "Close"]].copy()
-    signals["Fast_Average"] = stock_data.loc[predictions.index, "Fast_Average"]
-    signals["Slow_Average"] = stock_data.loc[predictions.index, "Slow_Average"]
-    signals["RSI"] = stock_data.loc[predictions.index, "Relative_Strength_Index"]
-    signals["Up_Probability"] = predictions["Up_Probability"] * 100
-    signals["ML_Trusted"] = predictions["Fold"].map(trust).astype(bool)
-    return signals
+    rows = stock_data.dropna(subset=["Close", "Fast_Average", "Slow_Average", "Relative_Strength_Index"])
+    signals = rows[["Open", "High", "Low", "Close", "Fast_Average", "Slow_Average"]].copy()
+    signals["RSI"] = rows["Relative_Strength_Index"]
+    return signals.iloc[warmup_days:]
 
 
 def _above(value, level):
@@ -153,28 +117,13 @@ def _number(value):
     return None if math.isnan(value) else value
 
 
-def ml_rule_signal(probability, rsi, model_trusted):
-    """The bot's old rule (until Dec 2026): BUY, SELL or HOLD from the ML probability.
-
-    BUY needs probability >= 55%, RSI < 70 and a trusted model; SELL at <= 45%.
-    """
-    probability, rsi = _number(probability), _number(rsi)
-    if probability is None:
-        return "HOLD"
-    if probability <= risk_rules.SELL_MAX_PROBABILITY:
-        return "SELL"
-    if (probability >= risk_rules.BUY_MIN_PROBABILITY and rsi is not None
-            and rsi < risk_rules.RSI_OVERBOUGHT and model_trusted):
-        return "BUY"
-    return "HOLD"
-
-
 def strategy_signal(strategy, row):
     """BUY, SELL or HOLD for one stock on one day.
 
     Trend strategies say BUY while the trend is up and SELL once it is not
     (HOLD if an average is missing); the 20/50 ones use the live bot's
-    risk_rules.trend_signal. Bracket strategies use the old ML rule.
+    risk_rules.trend_signal. brackets_only buys while RSI < 70 and never sells
+    on a signal (its brackets close every trade).
     """
     if strategy in TREND_STRATEGIES:
         if strategy == "close_over_50":
@@ -182,13 +131,9 @@ def strategy_signal(strategy, row):
             signal = "HOLD" if up is None else ("BUY" if up else "SELL")
         else:
             signal = risk_rules.trend_signal(_number(row["Fast_Average"]), _number(row["Slow_Average"]))
-        if signal == "BUY" and strategy == "trend_20_over_50_ml":
-            return "BUY" if float(row["Up_Probability"]) >= risk_rules.BUY_MIN_PROBABILITY else "HOLD"
         return signal
-    if strategy == "brackets_only":
-        return "BUY" if row["RSI"] < risk_rules.RSI_OVERBOUGHT else "HOLD"
-    trusted = bool(row["ML_Trusted"]) if strategy == "bot_with_ml_gate" else True
-    return ml_rule_signal(row["Up_Probability"], row["RSI"], trusted)
+    rsi = _number(row["RSI"])
+    return "BUY" if rsi is not None and rsi < risk_rules.RSI_OVERBOUGHT else "HOLD"
 
 
 # ---------- Simulation ----------------------------------------------------
@@ -442,7 +387,7 @@ def run_all(signals_by_symbol, take_profit_pct, stop_loss_pct,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS)
-    parser.add_argument("--period", default="10y", help="Yahoo history to download (the first ~2 years train the model)")
+    parser.add_argument("--period", default="10y", help="Yahoo history to download (the first ~2 years are skipped as warm-up)")
     parser.add_argument("--take-profit", type=float, default=risk_rules.DEFAULT_TAKE_PROFIT_PCT)
     parser.add_argument("--stop-loss", type=float, default=risk_rules.DEFAULT_STOP_LOSS_PCT)
     parser.add_argument("--trailing-stop", type=float, default=risk_rules.TRAILING_STOP_PCT,
@@ -458,10 +403,9 @@ def main(argv=None):
     for symbol in args.symbols:
         signals = prepare_signals(get_stock_indicators(symbol, period=args.period))
         signals_by_symbol[symbol] = signals
-        print(f"{symbol}: {len(signals)} test days from {signals.index[0].date()} to {signals.index[-1].date()}, "
-              f"model trusted on {signals['ML_Trusted'].mean() * 100:.0f}% of them, "
-              f"ML prob >= {risk_rules.BUY_MIN_PROBABILITY:g}% on {(signals['Up_Probability'] >= risk_rules.BUY_MIN_PROBABILITY).mean() * 100:.0f}%, "
-              f"<= {risk_rules.SELL_MAX_PROBABILITY:g}% on {(signals['Up_Probability'] <= risk_rules.SELL_MAX_PROBABILITY).mean() * 100:.0f}%")
+        if signals.empty:
+            raise SystemExit(f"{symbol}: not enough price history after the {WARMUP_DAYS}-day warm-up")
+        print(f"{symbol}: {len(signals)} test days from {signals.index[0].date()} to {signals.index[-1].date()}")
 
     dates = _common_dates(signals_by_symbol)
     print(f"\nBacktest {dates[0].date()} to {dates[-1].date()} ({len(dates)} trading days), "
@@ -488,10 +432,10 @@ def main(argv=None):
     if args.grid:
         print("\nOther take-profit / stop-loss pairs (yearly return % / worst drop % / win %):")
         pairs = [(tp, sl) for tp in (5.0, 10.0, 20.0) for sl in (3.0, 5.0, 10.0)]
-        print(f"{'TP/SL':<10}" + "".join(f"{s:>30}" for s in BRACKET_STRATEGIES[1:]))
+        print(f"{'TP/SL':<10}" + "".join(f"{s:>30}" for s in BRACKET_STRATEGIES))
         for tp, sl in pairs:
             cells = []
-            for strategy in BRACKET_STRATEGIES[1:]:
+            for strategy in BRACKET_STRATEGIES:
                 equity, trades = run_backtest(signals_by_symbol, strategy, tp, sl)
                 s = summarize(equity, trades)
                 cells.append(f"{_fmt(s['yearly_return_pct'], '+.1f')} / {_fmt(s['max_drawdown_pct'], '.1f')} / "

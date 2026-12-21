@@ -12,19 +12,15 @@ position with a 15% trailing stop. After a trailing stop sells a stock, the
 bot waits for the 20-day average to dip to or below the 50-day before it
 buys that stock again, so it does not buy straight back into the same move.
 
-The ML up-probability thresholds below are the old buy/sell rule. They are
-kept for the backtest's comparison and the ML report, but no longer decide
-live trades.
+The RandomForest ML model that used to gate buys was removed in Dec 2026:
+it never beat always guessing "up" and added nothing in the backtest.
 """
 
 import math
 import re
 from datetime import date, datetime
 
-# Old ML rule (backtest comparison only, see the module docstring).
-BUY_MIN_PROBABILITY = 55.0   # ML 5-day up probability (%) needed to buy
-SELL_MAX_PROBABILITY = 45.0  # at or below this the old rules said sell
-RSI_OVERBOUGHT = 70.0        # old rule: no new buys at or above this RSI
+RSI_OVERBOUGHT = 70.0        # backtest's brackets_only rule: no new buys at or above this RSI
 
 TRAILING_STOP_PCT = 15.0     # sell once the price falls this far below its high since buying
 TRAILING_STOP_RANGE = (1.0, 50.0)

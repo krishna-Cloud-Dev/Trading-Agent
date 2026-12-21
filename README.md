@@ -1,7 +1,7 @@
 # AI Paper Trading Agent
 
 An automated **paper-trading** bot (Alpaca paper account, no real money) that combines
-technical indicators, a RandomForest model and Gemini news analysis, plus a Streamlit dashboard.
+a 20/50-day trend rule, a trailing stop and Gemini news analysis, plus a Streamlit dashboard.
 
 ## How it works
 
@@ -11,11 +11,7 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
    AAPL, MSFT, NVDA, GOOGL). Its take-profit / stop-loss % are no longer used by the live bot.
 3. If Alpaca's market clock says the market is closed, no orders are placed.
 4. For each stock, `trading_agent.analyze_stock` downloads 5 years of prices (yfinance),
-   computes 20/50-day averages and RSI, and trains a RandomForest for a 5-day up probability.
-   Before trusting it, `model_evaluation.py` runs a walk-forward test: train on the past,
-   score on the next 3 months, step forward, repeat (with a 5-day gap so no training answer
-   uses a test-period price). The model must beat always guessing "the stock goes up" by at
-   least 3 percentage points overall and in at least half of the test periods.
+   and computes 20/50-day averages and RSI.
 5. Gemini reviews the numbers and recent headlines and returns BUY / SELL / HOLD with a risk level.
 6. **`risk_rules.py` has the final say** (Gemini can only veto a buy). Since Dec 2026 the bot
    follows the rule that backtested best (`trend_20_over_50_trailing_intraday` in the backtest):
@@ -26,8 +22,8 @@ technical indicators, a RandomForest model and Gemini news analysis, plus a Stre
      the 50-day before buying that stock again
    - Max 20% of equity per new stock, 80% of equity invested in total, never more than 95% of cash
    - No new buys once the account is down 3% or more today
-   - The ML probability and its walk-forward check are still reported and logged, but no longer
-     decide trades (they never beat "the stock goes up" in the backtest)
+   - The RandomForest ML model the bot used until Dec 2026 was removed: out of sample it never
+     beat always guessing "the stock goes up", and in the backtest it added nothing to any rule
 7. Buys are market orders; once filled, the bot places the trailing stop. At the end of every run
    it checks every open position: one without a trailing stop (a late fill, or a position from the
    old take-profit / stop-loss brackets) gets its old exit orders cancelled and a trailing stop
@@ -81,7 +77,6 @@ The same names go in GitHub Actions secrets and Streamlit Secrets.
 python -m pytest -q tests      # safety tests, no network or real keys needed
 streamlit run dashboard.py     # dashboard
 python paper_trader.py         # one bot run against the paper account
-python train_model_RFC.py MSFT # walk-forward report for one stock, by test period
 python backtest_strategy.py    # replay the bot's rules on 10 years of prices (needs Yahoo)
 python telegram_bot.py         # answer waiting Telegram commands once
 ```
@@ -90,17 +85,16 @@ python telegram_bot.py         # answer waiting Telegram commands once
 
 `backtest_strategy.py` replays the bot's own rules from `risk_rules.py` (signals, sizing caps,
 daily loss limit, take-profit / stop-loss brackets) on one $100,000 paper account and compares:
-the bot as it runs (with the ML gate), the same rules without the gate, brackets only (no ML,
-buy when RSI < 70), and buy-and-hold with 100% and with 20% of the account (the bot's cap on
-invested money). ML probabilities are out of sample. Gemini is not simulated: it is assumed
-to agree with every rule BUY, so real buys can only be fewer.
+the live rule (`trend_20_over_50_trailing_intraday`), the old take-profit / stop-loss brackets
+(`brackets_only`, buy when RSI < 70), and buy-and-hold with 100% and with 80% of the account
+(the bot's cap on invested money). The first ~2 years of prices are skipped as warm-up.
+Gemini is not simulated: it is assumed to agree with every rule BUY, so real buys can only be fewer.
 
-It also tests longer-holding trend rules that exist only in the backtest (the live bot does not
-use them): hold while the 20-day average is above the 50-day (`trend_20_over_50`), the same with
-a trailing stop (`--trailing-stop`, default 15%), the same with an ML probability check on buys,
-and hold while the close is above the 50-day average (`close_over_50`). Trend rules have no
-take-profit or fixed stop-loss. The report shows every rule twice: with the bot's sizing caps
-(5% per stock, 20% in total) and allowed to be fully invested, to compare with buy-and-hold 100%. Yahoo is blocked in cloud sessions,
+It also tests trend rules that exist only in the backtest: hold while the 20-day average is
+above the 50-day (`trend_20_over_50`), the same with a trailing stop checked on closes
+(`--trailing-stop`, default 15%), and hold while the close is above the 50-day average
+(`close_over_50`). Trend rules have no take-profit or fixed stop-loss. The report shows every
+rule twice: with the bot's sizing caps (20% per stock, 80% in total) and allowed to be fully invested, to compare with buy-and-hold 100%. Yahoo is blocked in cloud sessions,
 so run it from the Actions tab ("Backtest trading strategy"); the report is in the run summary
 and every trade is in the `backtest-trades` artifact.
 

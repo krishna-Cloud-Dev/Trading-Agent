@@ -252,19 +252,15 @@ def merge_equity(alpaca_points, snapshot_points):
 # --- Supabase (best effort) -----------------------------------------------
 
 def decision_row(market_report, decision, execution_status, decided_at=None):
-    beats = market_report.get("ml_beats_baseline")
+    # The old ml_* columns stay in the table for earlier rows; new rows leave them empty.
     return {
         "decided_at": _iso(decided_at or datetime.now(timezone.utc)),
         "symbol": market_report["symbol"],
         "price": _to_float(market_report.get("latest_close")),
-        "ml_up_probability": _to_float(market_report.get("ml_up_probability")),
         "action": decision["action"],
         "risk_level": decision["risk_level"],
         "execution_status": execution_status,
         "reason": decision["reason"],
-        "ml_walk_forward_accuracy": _to_float(market_report.get("ml_walk_forward_accuracy")),
-        "ml_baseline_accuracy": _to_float(market_report.get("ml_baseline_accuracy")),
-        "ml_beats_baseline": bool(beats) if beats is not None else None,
     }
 
 

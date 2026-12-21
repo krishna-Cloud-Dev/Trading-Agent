@@ -188,11 +188,13 @@ class FakeAlpaca:
 
 
 def test_decision_row_is_json_safe():
-    report = {"symbol": "AAPL", "latest_close": np.float64(100.5), "ml_up_probability": np.float64("nan"),
-              "ml_beats_baseline": np.bool_(True)}
+    report = {"symbol": "AAPL", "latest_close": np.float64(100.5)}
     row = th.decision_row(report, {"action": "HOLD", "risk_level": "LOW", "reason": "r"}, "NO ORDER")
-    assert type(row["price"]) is float and row["ml_up_probability"] is None
-    assert row["ml_beats_baseline"] is True and row["ml_walk_forward_accuracy"] is None
+    assert type(row["price"]) is float and row["price"] == 100.5
+    assert not any(key.startswith("ml_") for key in row)  # the ML model was removed
+    nan_row = th.decision_row({"symbol": "AAPL", "latest_close": np.float64("nan")},
+                              {"action": "HOLD", "risk_level": "LOW", "reason": "r"}, "NO ORDER")
+    assert nan_row["price"] is None
 
 
 def test_sync_saves_fills_and_equity_snapshot():
@@ -213,7 +215,7 @@ def test_bot_saves_each_decision_to_supabase(monkeypatch, tmp_path):
     db = FakeSupabase()
     monkeypatch.setattr(paper_trader, "supabase", db)
     monkeypatch.chdir(tmp_path)
-    report = {"symbol": "AAPL", "latest_close": 100.0, "ml_up_probability": 50.0}
+    report = {"symbol": "AAPL", "latest_close": 100.0, "fast_average": 99.0, "slow_average": 95.0}
     paper_trader.log_trade_decision(report, {"action": "HOLD", "risk_level": "LOW", "reason": "r"}, "x")
     paper_trader.save_decision(db, report, {"action": "HOLD", "risk_level": "LOW", "reason": "r"}, "x")
     assert db.calls[0][:2] == ("insert", "trade_decisions")
