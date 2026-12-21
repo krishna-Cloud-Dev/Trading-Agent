@@ -145,11 +145,15 @@ def _common_dates(signals_by_symbol):
     return dates.sort_values()
 
 
-def shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, symbol_count):
+def shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, symbol_count, symbol_fraction=None):
     """Whole shares for a new buy. "bot" uses the bot's caps; "equal" allows
-    an equal share of the whole account per stock, limited by free cash."""
+    an equal share of the whole account per stock, limited by free cash.
+    symbol_fraction, if given, lowers the bot's per-stock cap (backtest only)."""
     if sizing == "bot":
-        return risk_rules.calculate_shares_to_buy(price, cash, equity, held_value, pending_buy_value)
+        shares = risk_rules.calculate_shares_to_buy(price, cash, equity, held_value, pending_buy_value)
+        if symbol_fraction is not None and price > 0:
+            shares = min(shares, int(equity * symbol_fraction // price))
+        return shares
     if price <= 0 or equity <= 0 or symbol_count <= 0:
         return 0
     spend = min(equity / symbol_count * EQUAL_WEIGHT_BUFFER, (cash - pending_buy_value) * EQUAL_WEIGHT_BUFFER)
@@ -158,8 +162,16 @@ def shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, sy
 
 def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT_TAKE_PROFIT_PCT,
                  stop_loss_pct=risk_rules.DEFAULT_STOP_LOSS_PCT, starting_cash=STARTING_CASH,
-                 slippage=SLIPPAGE, trailing_stop_pct=risk_rules.TRAILING_STOP_PCT, sizing="bot"):
+                 slippage=SLIPPAGE, trailing_stop_pct=risk_rules.TRAILING_STOP_PCT, sizing="bot",
+                 rank_by=None, rank_top=None, symbol_fraction=None):
     """Simulate one strategy on one account. Returns (equity Series, trades DataFrame).
+
+    Backtest-only options for wide watchlists, where cash runs out before
+    every BUY can be filled: rank_by names a signal column (higher is
+    better); each day stocks are considered strongest first instead of in
+    watchlist order, and missing scores go last. rank_top also skips new
+    buys outside the day's top rank_top scores. symbol_fraction lowers the
+    per-stock cap of "bot" sizing (more, smaller positions).
 
     take_profit_pct / stop_loss_pct are either numbers or {symbol: number};
     they apply only to the bracket strategies. trailing_stop_pct applies to
@@ -256,7 +268,13 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
         loss_limit_hit = previous_equity is not None and risk_rules.daily_loss_exceeded(equity, previous_equity)
         previous_equity = equity
         pending_buy_value = 0.0
-        for symbol in data:
+        order, allowed = list(data), None
+        if rank_by:
+            scores = {s: _number(data[s].at[date, rank_by]) for s in data}
+            order = sorted(data, key=lambda s: (scores[s] is None, -(scores[s] or 0.0)))
+            if rank_top:
+                allowed = {s for s in order[:rank_top] if scores[s] is not None}
+        for symbol in order:
             row = data[symbol].loc[date]
             signal = strategy_signal(strategy, row)
             if signal == "SELL":
@@ -271,9 +289,10 @@ def run_backtest(signals_by_symbol, strategy, take_profit_pct=risk_rules.DEFAULT
             if signal == "SELL" and symbol in positions:
                 pending_sells[symbol] = "sell_signal"
             elif (signal == "BUY" and symbol not in positions and not loss_limit_hit
-                  and symbol not in wait_for_new_trend):
+                  and symbol not in wait_for_new_trend and (allowed is None or symbol in allowed)):
                 price = float(row["Close"])
-                shares = shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, len(data))
+                shares = shares_to_buy(sizing, price, cash, equity, held_value, pending_buy_value, len(data),
+                                       symbol_fraction)
                 if shares > 0:
                     tp = sl = None
                     if uses_brackets:

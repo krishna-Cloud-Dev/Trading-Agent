@@ -20,6 +20,9 @@ Reports:
    damage on the losers?
 4. Random 4-stock watchlists at the bot's caps, versus buying and holding
    the same four at 80% invested (MAX_PORTFOLIO_FRACTION).
+5. Ranking: the live rule on the whole universe, but each day new buys go
+   to the strongest trends first (RANK_SCORES), optionally only within the
+   day's top 10, and with smaller per-stock caps so more stocks fit.
 Benchmarks: equal-weight buy-and-hold of the universe, and SPY.
 
 No ML here: the rules tested do not use it, so no model is trained.
@@ -27,6 +30,7 @@ Run: python backtest_universe.py --period 10y --start 2019-03-01
 """
 
 import argparse
+import math
 import random
 
 import pandas
@@ -58,12 +62,34 @@ STRATEGIES = [LIVE_STRATEGY, "brackets_only"]
 SHORT_NAMES = {LIVE_STRATEGY: "live_rule", "brackets_only": "brackets_only"}
 
 
+# Trend-strength scores for ranking buys (report 5). Each uses only closes
+# up to that day; higher is stronger.
+RANK_SCORES = {
+    "Trend_Gap": "how far the 20-day average is above the 50-day",
+    "Momentum_6m": "6-month price change",
+    "Momentum_12_1": "12-month change, leaving out the last month",
+    "Momentum_6m_Risk": "6-month change divided by its volatility",
+}
+
+
+SCORE_LABELS = {"Trend_Gap": "gap", "Momentum_6m": "mom6", "Momentum_12_1": "mom12-1",
+                "Momentum_6m_Risk": "mom6/vol"}
+
+
 def signals_from_indicators(stock_data):
-    """The columns run_backtest needs, without any ML (rules here ignore it)."""
+    """The columns run_backtest needs, plus the RANK_SCORES columns.
+
+    Call this on the full history, before in_window, so the 6- and 12-month
+    scores already have their lookback on the first test day.
+    """
     signals = stock_data[["Open", "High", "Low", "Close", "Fast_Average", "Slow_Average"]].copy()
     signals["RSI"] = stock_data["Relative_Strength_Index"]
-    signals["Up_Probability"] = float("nan")
-    signals["ML_Trusted"] = False
+    close = signals["Close"]
+    signals["Trend_Gap"] = signals["Fast_Average"] / signals["Slow_Average"] - 1
+    signals["Momentum_6m"] = close / close.shift(126) - 1
+    signals["Momentum_12_1"] = close.shift(21) / close.shift(252) - 1
+    volatility = close.pct_change().rolling(126).std() * math.sqrt(126)
+    signals["Momentum_6m_Risk"] = signals["Momentum_6m"] / volatility
     return signals
 
 
@@ -126,7 +152,8 @@ def random_watchlists(signals_by_symbol, size, samples, seed, trailing_stop_pct)
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--symbols", nargs="+", default=UNIVERSE_2015)
-    parser.add_argument("--period", default="10y")
+    parser.add_argument("--period", default="12y",
+                        help="Yahoo history; keep 1+ year before --start for the 12-month score")
     parser.add_argument("--start", default="2019-03-01",
                         help="First test day; the default matches backtest_strategy.py's window")
     parser.add_argument("--end", default=None)
@@ -135,6 +162,7 @@ def main(argv=None):
     parser.add_argument("--samples", type=int, default=200, help="Random 4-stock watchlists for report 4")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--csv", help="Write the per-stock table to this CSV file")
+    parser.add_argument("--only-ranking", action="store_true", help="Skip reports 1-4")
     args = parser.parse_args(argv)
 
     from get_stock_data import get_stock_indicators  # needs network, so imported here
@@ -196,6 +224,44 @@ def main(argv=None):
     ref["buy_and_hold_80"] = summarize(buy_and_hold(bot_list, risk_rules.MAX_PORTFOLIO_FRACTION))
     print(format_table(ref))
 
+    if not args.only_ranking:
+        basic_reports(universe, bench, args)
+    ranking_report(universe, bench, args)
+
+
+def ranking_report(universe, bench, args):
+    """5. The live rule with buys ranked by trend strength, on the whole universe."""
+    caps = [risk_rules.MAX_SYMBOL_FRACTION, 0.10, 0.05]
+    print(f"\n5. Whole universe, live rule, new buys ranked by trend strength (strongest first). "
+          f"Total cap {risk_rules.MAX_PORTFOLIO_FRACTION:.0%}; per-stock cap 20% (the bot), 10% or 5%. "
+          f"'top 10' = only buy stocks ranked in the day's top 10.")
+    for score, meaning in RANK_SCORES.items():
+        print(f"   {SCORE_LABELS[score]}: {meaning}")
+    results = {}
+    for cap in caps:
+        equity, trades = run_backtest(universe, LIVE_STRATEGY, trailing_stop_pct=args.trailing_stop,
+                                      symbol_fraction=cap)
+        results[f"as listed cap {cap:.0%}"] = summarize(equity, trades)
+        for score in RANK_SCORES:
+            for top in (None, 10):
+                equity, trades = run_backtest(universe, LIVE_STRATEGY, trailing_stop_pct=args.trailing_stop,
+                                              rank_by=score, rank_top=top, symbol_fraction=cap)
+                label = f"{SCORE_LABELS[score]}{' top10' if top else ''} cap {cap:.0%}"
+                results[label] = summarize(equity, trades)
+    results["universe_equal_80"] = bench["universe_equal_80"]
+    results["universe_equal_100"] = bench["universe_equal_100"]
+    if "SPY_100" in bench:
+        results["SPY_100"] = bench["SPY_100"]
+    print(format_table(results))
+    ranked = {k: v for k, v in results.items() if "%" in k and not k.startswith("as listed")}
+    best = max(ranked, key=lambda k: yearly(ranked[k]))
+    print(f"\nBest ranked version: {best}: {yearly(ranked[best]):+.1f}%/yr, worst drop "
+          f"{ranked[best]['max_drawdown_pct']:.1f}%, vs holding the universe at 80% "
+          f"{yearly(bench['universe_equal_80']):+.1f}%/yr, {bench['universe_equal_80']['max_drawdown_pct']:.1f}%.")
+
+
+def basic_reports(universe, bench, args):
+    """Reports 1-4."""
     # 1. Whole universe at the bot's caps, several watchlist orders.
     print(f"\n1. Whole universe ({len(universe)} stocks) at the bot's caps "
           f"({risk_rules.MAX_SYMBOL_FRACTION:.0%} per stock, {risk_rules.MAX_PORTFOLIO_FRACTION:.0%} in total). "

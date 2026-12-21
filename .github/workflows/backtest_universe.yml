@@ -17,7 +17,7 @@ on:
         default: "2019-03-01"
       period:
         description: "Price history to download"
-        default: "10y"
+        default: "12y"
       trailing_stop:
         description: "Trailing stop %"
         default: "15"
@@ -48,7 +48,7 @@ jobs:
       - name: Backtest on real prices
         env:
           START: ${{ matrix.start }}
-          PERIOD: ${{ inputs.period || '10y' }}
+          PERIOD: ${{ inputs.period || '12y' }}
           TRAILING_STOP: ${{ inputs.trailing_stop || '15' }}
           SYMBOLS: ${{ inputs.symbols }}
         # SYMBOLS is split into words on purpose.
